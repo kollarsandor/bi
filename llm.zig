@@ -50,6 +50,11 @@ pub const StreamHandler = struct {
     on_chunk: *const fn (ctx: *anyopaque, text: []const u8) anyerror!void,
 };
 
+pub const ChatMessage = struct {
+    role: []const u8,
+    content: []const u8,
+};
+
 pub fn completeStream(
     allocator: std.mem.Allocator,
     api_key: []const u8,
@@ -59,6 +64,39 @@ pub fn completeStream(
     if (std.mem.trim(u8, api_key, " \t\r\n").len == 0) return error.MissingRequiredEnv;
     if (prompt.len == 0) return error.InvalidArgument;
     return doStreamRequest(allocator, api_key, prompt, handler);
+}
+
+pub fn completeStreamMessages(
+    allocator: std.mem.Allocator,
+    api_key: []const u8,
+    messages: []const ChatMessage,
+    handler: StreamHandler,
+) !void {
+    if (std.mem.trim(u8, api_key, " \t\r\n").len == 0) return error.MissingRequiredEnv;
+    if (messages.len == 0) return error.InvalidArgument;
+    for (messages) |m| {
+        if (m.role.len == 0 or m.content.len == 0) return error.InvalidArgument;
+    }
+
+    const RequestPayload = struct {
+        model: []const u8,
+        messages: []const ChatMessage,
+        max_tokens: u32,
+        stream: bool,
+    };
+
+    const payload = RequestPayload{
+        .model = model_name,
+        .messages = messages,
+        .max_tokens = max_tokens,
+        .stream = true,
+    };
+
+    var body_list = std.ArrayList(u8).init(allocator);
+    defer body_list.deinit();
+    try std.json.stringify(payload, .{}, body_list.writer());
+
+    return streamWithBody(allocator, api_key, body_list.items, handler);
 }
 
 fn extractText(allocator: std.mem.Allocator, json_str: []const u8) ![]u8 {
@@ -343,6 +381,15 @@ fn doStreamRequest(
     defer body_list.deinit();
     try std.json.stringify(payload, .{}, body_list.writer());
 
+    return streamWithBody(allocator, api_key, body_list.items, handler);
+}
+
+fn streamWithBody(
+    allocator: std.mem.Allocator,
+    api_key: []const u8,
+    body: []const u8,
+    handler: StreamHandler,
+) !void {
     const auth_header = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{api_key});
     defer allocator.free(auth_header);
 
@@ -394,7 +441,7 @@ fn doStreamRequest(
             stdin_file.close();
             child.stdin = null;
         }
-        stdin_file.writeAll(body_list.items) catch |err| switch (err) {
+        stdin_file.writeAll(body) catch |err| switch (err) {
             error.BrokenPipe,
             error.ConnectionResetByPeer,
             error.OperationAborted,

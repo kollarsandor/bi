@@ -1,7 +1,10 @@
 const std = @import("std");
 const llm = @import("llm.zig");
+const sessions = @import("sessions.zig");
 
 const Allocator = std.mem.Allocator;
+
+const index_html_bytes: []const u8 = @embedFile("index.html");
 
 const ServerContext = struct {
     allocator: Allocator,
@@ -9,6 +12,7 @@ const ServerContext = struct {
     max_request_body: usize,
     max_prompt_bytes: usize,
     max_requests_per_connection: usize,
+    sessions: *sessions.Store,
 };
 
 const listen_host: []const u8 = "0.0.0.0";
@@ -20,10 +24,15 @@ const default_max_connections: usize = 256;
 const default_max_requests_per_connection: usize = 100;
 
 const Route = enum {
+    index,
     info,
     health,
     chat,
     chat_stream,
+    api_chat,
+    api_agent,
+    api_sessions,
+    api_session_id,
     not_found,
 };
 
@@ -82,10 +91,44 @@ const sse_headers = [_]std.http.Header{
 
 const cors_preflight_headers = [_]std.http.Header{
     .{ .name = "access-control-allow-origin", .value = "*" },
-    .{ .name = "access-control-allow-methods", .value = "GET, HEAD, POST, OPTIONS" },
+    .{ .name = "access-control-allow-methods", .value = "GET, HEAD, POST, DELETE, OPTIONS" },
     .{ .name = "access-control-allow-headers", .value = "content-type, authorization" },
     .{ .name = "access-control-max-age", .value = "86400" },
     .{ .name = "cache-control", .value = "no-store" },
+};
+
+const html_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "text/html; charset=utf-8" },
+    .{ .name = "access-control-allow-origin", .value = "*" },
+    .{ .name = "cache-control", .value = "no-cache" },
+};
+
+const index_method_not_allowed_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "application/json; charset=utf-8" },
+    .{ .name = "access-control-allow-origin", .value = "*" },
+    .{ .name = "cache-control", .value = "no-store" },
+    .{ .name = "allow", .value = "GET, HEAD, OPTIONS" },
+};
+
+const api_chat_method_not_allowed_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "application/json; charset=utf-8" },
+    .{ .name = "access-control-allow-origin", .value = "*" },
+    .{ .name = "cache-control", .value = "no-store" },
+    .{ .name = "allow", .value = "POST, OPTIONS" },
+};
+
+const api_sessions_method_not_allowed_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "application/json; charset=utf-8" },
+    .{ .name = "access-control-allow-origin", .value = "*" },
+    .{ .name = "cache-control", .value = "no-store" },
+    .{ .name = "allow", .value = "GET, HEAD, OPTIONS" },
+};
+
+const api_session_id_method_not_allowed_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "application/json; charset=utf-8" },
+    .{ .name = "access-control-allow-origin", .value = "*" },
+    .{ .name = "cache-control", .value = "no-store" },
+    .{ .name = "allow", .value = "GET, HEAD, DELETE, OPTIONS" },
 };
 
 pub fn main() !void {
@@ -149,12 +192,16 @@ pub fn main() !void {
         return error.InvalidConfiguration;
     }
 
+    var session_store = sessions.Store.init(allocator);
+    defer session_store.deinit();
+
     const ctx = ServerContext{
         .allocator = allocator,
         .api_key = api_key,
         .max_request_body = request_body_limit,
         .max_prompt_bytes = prompt_limit,
         .max_requests_per_connection = max_requests_per_connection,
+        .sessions = &session_store,
     };
 
     const address = std.net.Address.parseIp(listen_host_value, listen_port_value) catch |err| {
@@ -257,6 +304,37 @@ fn handleRequest(ctx: ServerContext, request: *std.http.Server.Request, keep_ali
     }
 
     switch (route) {
+        .index => {
+            switch (method) {
+                .GET => {
+                    const drained = try discardRequestBodyLimited(request, ctx.max_request_body);
+                    if (!drained) {
+                        try sendErrorJson(request, .payload_too_large, "request body too large", false, &json_headers);
+                        return;
+                    }
+                    try respondIndex(request, false, keep_alive);
+                    return;
+                },
+                .HEAD => {
+                    const drained = try discardRequestBodyLimited(request, ctx.max_request_body);
+                    if (!drained) {
+                        try sendErrorJson(request, .payload_too_large, "request body too large", false, &json_headers);
+                        return;
+                    }
+                    try respondIndex(request, true, keep_alive);
+                    return;
+                },
+                else => {
+                    const drained = try discardRequestBodyLimited(request, ctx.max_request_body);
+                    if (!drained) {
+                        try sendErrorJson(request, .payload_too_large, "request body too large", false, &json_headers);
+                        return;
+                    }
+                    try sendErrorJson(request, .method_not_allowed, "method not allowed", keep_alive, &index_method_not_allowed_headers);
+                    return;
+                },
+            }
+        },
         .info => {
             switch (method) {
                 .GET => {
@@ -353,6 +431,96 @@ fn handleRequest(ctx: ServerContext, request: *std.http.Server.Request, keep_ali
                 },
             }
         },
+        .api_chat, .api_agent => {
+            switch (method) {
+                .POST => {
+                    try handleApiChat(ctx, request);
+                    return;
+                },
+                else => {
+                    const drained = try discardRequestBodyLimited(request, ctx.max_request_body);
+                    if (!drained) {
+                        try sendErrorJson(request, .payload_too_large, "request body too large", false, &json_headers);
+                        return;
+                    }
+                    try sendErrorJson(request, .method_not_allowed, "method not allowed", keep_alive, &api_chat_method_not_allowed_headers);
+                    return;
+                },
+            }
+        },
+        .api_sessions => {
+            switch (method) {
+                .GET => {
+                    const drained = try discardRequestBodyLimited(request, ctx.max_request_body);
+                    if (!drained) {
+                        try sendErrorJson(request, .payload_too_large, "request body too large", false, &json_headers);
+                        return;
+                    }
+                    try handleApiSessions(ctx, request, false, keep_alive);
+                    return;
+                },
+                .HEAD => {
+                    const drained = try discardRequestBodyLimited(request, ctx.max_request_body);
+                    if (!drained) {
+                        try sendErrorJson(request, .payload_too_large, "request body too large", false, &json_headers);
+                        return;
+                    }
+                    try handleApiSessions(ctx, request, true, keep_alive);
+                    return;
+                },
+                else => {
+                    const drained = try discardRequestBodyLimited(request, ctx.max_request_body);
+                    if (!drained) {
+                        try sendErrorJson(request, .payload_too_large, "request body too large", false, &json_headers);
+                        return;
+                    }
+                    try sendErrorJson(request, .method_not_allowed, "method not allowed", keep_alive, &api_sessions_method_not_allowed_headers);
+                    return;
+                },
+            }
+        },
+        .api_session_id => {
+            const session_prefix = "/api/session/";
+            const id = raw_path[session_prefix.len..];
+            switch (method) {
+                .GET => {
+                    const drained = try discardRequestBodyLimited(request, ctx.max_request_body);
+                    if (!drained) {
+                        try sendErrorJson(request, .payload_too_large, "request body too large", false, &json_headers);
+                        return;
+                    }
+                    try handleApiSessionGet(ctx, request, id, false, keep_alive);
+                    return;
+                },
+                .HEAD => {
+                    const drained = try discardRequestBodyLimited(request, ctx.max_request_body);
+                    if (!drained) {
+                        try sendErrorJson(request, .payload_too_large, "request body too large", false, &json_headers);
+                        return;
+                    }
+                    try handleApiSessionGet(ctx, request, id, true, keep_alive);
+                    return;
+                },
+                .DELETE => {
+                    const drained = try discardRequestBodyLimited(request, ctx.max_request_body);
+                    if (!drained) {
+                        try sendErrorJson(request, .payload_too_large, "request body too large", false, &json_headers);
+                        return;
+                    }
+                    try handleApiSessionDelete(ctx, request, id, keep_alive);
+                    return;
+                },
+                else => {
+                    const drained = try discardRequestBodyLimited(request, ctx.max_request_body);
+                    if (!drained) {
+                        try sendErrorJson(request, .payload_too_large, "request body too large", false, &json_headers);
+                        return;
+                    }
+                    try sendErrorJson(request, .method_not_allowed, "method not allowed", keep_alive, &api_session_id_method_not_allowed_headers);
+                    return;
+                },
+            }
+        },
         .not_found => {
             const drained = try discardRequestBodyLimited(request, ctx.max_request_body);
             if (!drained) {
@@ -363,6 +531,14 @@ fn handleRequest(ctx: ServerContext, request: *std.http.Server.Request, keep_ali
             return;
         },
     }
+}
+
+fn respondIndex(request: *std.http.Server.Request, head_only: bool, keep_alive: bool) !void {
+    try request.respond(if (head_only) "" else index_html_bytes, .{
+        .status = .ok,
+        .keep_alive = keep_alive,
+        .extra_headers = &html_headers,
+    });
 }
 
 fn respondInfo(ctx: ServerContext, request: *std.http.Server.Request, head_only: bool, keep_alive: bool) !void {
@@ -694,6 +870,351 @@ fn handleChatStream(ctx: ServerContext, request: *std.http.Server.Request) !void
     try response.end();
 }
 
+const StreamCtxApi = struct {
+    response: *std.http.Server.Response,
+    allocator: Allocator,
+    write_failed: bool,
+    chunk_count: usize,
+    text_buffer: *std.ArrayList(u8),
+
+    fn writeChunk(self_ptr: *anyopaque, text: []const u8) anyerror!void {
+        const self: *StreamCtxApi = @ptrCast(@alignCast(self_ptr));
+        if (self.write_failed) return;
+
+        self.text_buffer.appendSlice(text) catch {
+            self.write_failed = true;
+            return;
+        };
+
+        var buf = std.ArrayList(u8).init(self.allocator);
+        defer buf.deinit();
+
+        buf.appendSlice("data: {\"type\":\"content\",\"text\":") catch {
+            self.write_failed = true;
+            return;
+        };
+        std.json.stringify(text, .{}, buf.writer()) catch {
+            self.write_failed = true;
+            return;
+        };
+        buf.appendSlice("}\n\n") catch {
+            self.write_failed = true;
+            return;
+        };
+
+        const w = self.response.writer();
+        w.writeAll(buf.items) catch {
+            self.write_failed = true;
+            return;
+        };
+        self.response.flush() catch {
+            self.write_failed = true;
+            return;
+        };
+        self.chunk_count += 1;
+    }
+};
+
+fn handleApiChat(ctx: ServerContext, request: *std.http.Server.Request) !void {
+    if (!requestHasJsonContentType(request)) {
+        const drained = try discardRequestBodyLimited(request, ctx.max_request_body);
+        if (!drained) {
+            try sendErrorJson(request, .payload_too_large, "request body too large", false, &json_headers);
+            return;
+        }
+        try sendErrorJson(request, .unsupported_media_type, "content-type must be application/json", false, &json_headers);
+        return;
+    }
+
+    const body_reader = try request.reader();
+    const body = body_reader.readAllAlloc(ctx.allocator, ctx.max_request_body) catch |err| {
+        switch (err) {
+            error.StreamTooLong => {
+                try sendErrorJson(request, .payload_too_large, "request body too large", false, &json_headers);
+                return;
+            },
+            error.OutOfMemory => {
+                try sendErrorJson(request, .internal_server_error, "out of memory", false, &json_headers);
+                return;
+            },
+            else => return err,
+        }
+    };
+    defer ctx.allocator.free(body);
+
+    if (body.len == 0) {
+        try sendErrorJson(request, .bad_request, "empty request body", false, &json_headers);
+        return;
+    }
+
+    var parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, body, .{}) catch |err| {
+        if (err == error.OutOfMemory) {
+            try sendErrorJson(request, .internal_server_error, "out of memory", false, &json_headers);
+            return;
+        }
+        try sendErrorJson(request, .bad_request, "invalid json", false, &json_headers);
+        return;
+    };
+    defer parsed.deinit();
+
+    if (parsed.value != .object) {
+        try sendErrorJson(request, .bad_request, "expected json object", false, &json_headers);
+        return;
+    }
+
+    const message_val = parsed.value.object.get("message") orelse {
+        try sendErrorJson(request, .bad_request, "missing message field", false, &json_headers);
+        return;
+    };
+
+    if (message_val != .string) {
+        try sendErrorJson(request, .bad_request, "message must be a string", false, &json_headers);
+        return;
+    }
+
+    const message_text = message_val.string;
+
+    if (message_text.len == 0 or isBlankUtf8(message_text)) {
+        try sendErrorJson(request, .bad_request, "message must not be empty", false, &json_headers);
+        return;
+    }
+
+    if (message_text.len > ctx.max_prompt_bytes) {
+        try sendErrorJson(request, .payload_too_large, "message too large", false, &json_headers);
+        return;
+    }
+
+    const requested_sid: ?[]const u8 = blk: {
+        const v = parsed.value.object.get("session_id") orelse break :blk null;
+        switch (v) {
+            .string => |s| break :blk s,
+            else => break :blk null,
+        }
+    };
+
+    const session_id = ctx.sessions.getOrCreate(requested_sid) catch |err| {
+        std.debug.print("sessions.getOrCreate error: {s}\n", .{@errorName(err)});
+        try sendErrorJson(request, .internal_server_error, "session store error", false, &json_headers);
+        return;
+    };
+    defer ctx.allocator.free(session_id);
+
+    const appended_user = ctx.sessions.append(session_id, .user, message_text) catch |err| {
+        std.debug.print("sessions.append user error: {s}\n", .{@errorName(err)});
+        try sendErrorJson(request, .internal_server_error, "session store error", false, &json_headers);
+        return;
+    };
+    if (!appended_user) {
+        try sendErrorJson(request, .internal_server_error, "session vanished", false, &json_headers);
+        return;
+    }
+
+    const history = ctx.sessions.snapshot(ctx.allocator, session_id) catch |err| {
+        std.debug.print("sessions.snapshot error: {s}\n", .{@errorName(err)});
+        try sendErrorJson(request, .internal_server_error, "session store error", false, &json_headers);
+        return;
+    };
+    defer sessions.Store.freeMessageCopies(ctx.allocator, history);
+
+    var msgs = std.ArrayList(llm.ChatMessage).init(ctx.allocator);
+    defer msgs.deinit();
+
+    try msgs.append(.{ .role = "system", .content = llm.system_prompt });
+    for (history) |m| {
+        const role_str: []const u8 = switch (m.role) {
+            .user => "user",
+            .assistant => "assistant",
+        };
+        try msgs.append(.{ .role = role_str, .content = m.content });
+    }
+
+    var send_buffer: [16 * 1024]u8 = undefined;
+    var response = request.respondStreaming(.{
+        .send_buffer = &send_buffer,
+        .respond_options = .{
+            .status = .ok,
+            .keep_alive = false,
+            .extra_headers = &sse_headers,
+        },
+    });
+
+    var assistant_text = std.ArrayList(u8).init(ctx.allocator);
+    defer assistant_text.deinit();
+
+    var stream_ctx = StreamCtxApi{
+        .response = &response,
+        .allocator = ctx.allocator,
+        .write_failed = false,
+        .chunk_count = 0,
+        .text_buffer = &assistant_text,
+    };
+
+    {
+        const w = response.writer();
+        var session_event = std.ArrayList(u8).init(ctx.allocator);
+        defer session_event.deinit();
+        session_event.appendSlice("data: {\"type\":\"session\",\"session_id\":") catch {
+            stream_ctx.write_failed = true;
+        };
+        if (!stream_ctx.write_failed) {
+            std.json.stringify(session_id, .{}, session_event.writer()) catch {
+                stream_ctx.write_failed = true;
+            };
+        }
+        if (!stream_ctx.write_failed) {
+            session_event.appendSlice("}\n\n") catch {
+                stream_ctx.write_failed = true;
+            };
+        }
+        if (!stream_ctx.write_failed) {
+            w.writeAll(session_event.items) catch {
+                stream_ctx.write_failed = true;
+            };
+        }
+        if (!stream_ctx.write_failed) {
+            response.flush() catch {
+                stream_ctx.write_failed = true;
+            };
+        }
+    }
+
+    const handler = llm.StreamHandler{
+        .ctx = @ptrCast(&stream_ctx),
+        .on_chunk = StreamCtxApi.writeChunk,
+    };
+
+    if (!stream_ctx.write_failed) {
+        llm.completeStreamMessages(ctx.allocator, ctx.api_key, msgs.items, handler) catch |err| {
+            const name = @errorName(err);
+            std.debug.print("llm.completeStreamMessages error: {s}\n", .{name});
+
+            if (!stream_ctx.write_failed) {
+                const w = response.writer();
+                var err_buf = std.ArrayList(u8).init(ctx.allocator);
+                defer err_buf.deinit();
+                err_buf.appendSlice("data: {\"type\":\"error\",\"message\":") catch {};
+                std.json.stringify(name, .{}, err_buf.writer()) catch {};
+                err_buf.appendSlice("}\n\n") catch {};
+                w.writeAll(err_buf.items) catch {};
+                response.flush() catch {};
+            }
+
+            response.end() catch {};
+            return;
+        };
+    }
+
+    response.end() catch {};
+
+    if (assistant_text.items.len > 0) {
+        const appended = ctx.sessions.append(session_id, .assistant, assistant_text.items) catch |err| {
+            std.debug.print("sessions.append assistant error: {s}\n", .{@errorName(err)});
+            return;
+        };
+        _ = appended;
+    }
+}
+
+fn handleApiSessions(ctx: ServerContext, request: *std.http.Server.Request, head_only: bool, keep_alive: bool) !void {
+    const items = ctx.sessions.list(ctx.allocator) catch |err| {
+        std.debug.print("sessions.list error: {s}\n", .{@errorName(err)});
+        try sendErrorJson(request, .internal_server_error, "session store error", false, &json_headers);
+        return;
+    };
+    defer sessions.Store.freeList(ctx.allocator, items);
+
+    var out = std.ArrayList(u8).init(ctx.allocator);
+    defer out.deinit();
+
+    const writer = out.writer();
+    try writer.writeAll("{\"sessions\":[");
+    for (items, 0..) |m, i| {
+        if (i > 0) try writer.writeAll(",");
+        try writer.writeAll("{\"session_id\":");
+        try std.json.stringify(m.session_id, .{}, writer);
+        try writer.writeAll(",\"preview\":");
+        try std.json.stringify(m.preview, .{}, writer);
+        try writer.writeAll(",\"count\":");
+        try std.fmt.format(writer, "{d}", .{m.count});
+        try writer.writeAll(",\"updated_at\":");
+        try std.fmt.format(writer, "{d}", .{m.updated_at});
+        try writer.writeAll("}");
+    }
+    try writer.writeAll("]}");
+
+    try request.respond(if (head_only) "" else out.items, .{
+        .status = .ok,
+        .keep_alive = keep_alive,
+        .extra_headers = &json_headers,
+    });
+}
+
+fn handleApiSessionGet(ctx: ServerContext, request: *std.http.Server.Request, id: []const u8, head_only: bool, keep_alive: bool) !void {
+    if (!sessions.isValidId(id)) {
+        try sendErrorJson(request, .not_found, "session not found", keep_alive, &json_headers);
+        return;
+    }
+
+    const history = ctx.sessions.snapshot(ctx.allocator, id) catch |err| {
+        switch (err) {
+            error.SessionNotFound => {
+                try sendErrorJson(request, .not_found, "session not found", keep_alive, &json_headers);
+                return;
+            },
+            else => {
+                std.debug.print("sessions.snapshot error: {s}\n", .{@errorName(err)});
+                try sendErrorJson(request, .internal_server_error, "session store error", false, &json_headers);
+                return;
+            },
+        }
+    };
+    defer sessions.Store.freeMessageCopies(ctx.allocator, history);
+
+    var out = std.ArrayList(u8).init(ctx.allocator);
+    defer out.deinit();
+
+    const writer = out.writer();
+    try writer.writeAll("{\"messages\":[");
+    for (history, 0..) |m, i| {
+        if (i > 0) try writer.writeAll(",");
+        const role_str: []const u8 = switch (m.role) {
+            .user => "user",
+            .assistant => "assistant",
+        };
+        try writer.writeAll("{\"role\":");
+        try std.json.stringify(role_str, .{}, writer);
+        try writer.writeAll(",\"content\":");
+        try std.json.stringify(m.content, .{}, writer);
+        try writer.writeAll("}");
+    }
+    try writer.writeAll("]}");
+
+    try request.respond(if (head_only) "" else out.items, .{
+        .status = .ok,
+        .keep_alive = keep_alive,
+        .extra_headers = &json_headers,
+    });
+}
+
+fn handleApiSessionDelete(ctx: ServerContext, request: *std.http.Server.Request, id: []const u8, keep_alive: bool) !void {
+    if (!sessions.isValidId(id)) {
+        try sendErrorJson(request, .not_found, "session not found", keep_alive, &json_headers);
+        return;
+    }
+
+    const removed = ctx.sessions.delete(id);
+    if (!removed) {
+        try sendErrorJson(request, .not_found, "session not found", keep_alive, &json_headers);
+        return;
+    }
+
+    try request.respond("", .{
+        .status = .no_content,
+        .keep_alive = keep_alive,
+        .extra_headers = &json_headers,
+    });
+}
+
 fn sendErrorJson(request: *std.http.Server.Request, status: std.http.Status, message: []const u8, keep_alive: bool, headers: []const std.http.Header) !void {
     var out = std.ArrayList(u8).init(std.heap.page_allocator);
     defer out.deinit();
@@ -751,6 +1272,10 @@ fn routeForPath(allocator: Allocator, path: []const u8) !Route {
 
 fn routeForRawPath(path: []const u8) Route {
     if (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/index.html")) {
+        return .index;
+    }
+
+    if (std.mem.eql(u8, path, "/info")) {
         return .info;
     }
 
@@ -764,6 +1289,26 @@ fn routeForRawPath(path: []const u8) Route {
 
     if (std.mem.eql(u8, path, "/chat/stream")) {
         return .chat_stream;
+    }
+
+    if (std.mem.eql(u8, path, "/api/chat")) {
+        return .api_chat;
+    }
+
+    if (std.mem.eql(u8, path, "/api/agent")) {
+        return .api_agent;
+    }
+
+    if (std.mem.eql(u8, path, "/api/sessions")) {
+        return .api_sessions;
+    }
+
+    const session_prefix = "/api/session/";
+    if (std.mem.startsWith(u8, path, session_prefix)) {
+        const id = path[session_prefix.len..];
+        if (id.len > 0 and std.mem.indexOfScalar(u8, id, '/') == null) {
+            return .api_session_id;
+        }
     }
 
     return .not_found;
