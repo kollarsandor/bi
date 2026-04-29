@@ -8,6 +8,12 @@ pub const Error = error{
     EmptyResponse,
     HttpRequestFailed,
     HttpStatusError,
+    CurlSpawnFailed,
+    CurlNetworkError,
+    CurlTlsError,
+    CurlTimeout,
+    CurlAborted,
+    MissingStatusMarker,
 };
 
 pub const endpoint_url: []const u8 = "https://api.hpc-ai.com/inference/v1/chat/completions";
@@ -16,6 +22,8 @@ pub const system_prompt: []const u8 = "You are a helpful assistant.";
 pub const max_tokens: u32 = 128000;
 pub const max_attempts: u32 = 4;
 pub const max_response_bytes: usize = 256 * 1024 * 1024;
+pub const request_timeout_seconds: u32 = 300;
+pub const status_marker: []const u8 = "\n__HTTP_STATUS__";
 
 pub fn getRequiredEnv(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
     const value = std.process.getEnvVarOwned(allocator, name) catch |err| switch (err) {
@@ -134,6 +142,10 @@ fn isRetryable(err: anyerror) bool {
         error.BrokenPipe,
         error.SystemResources,
         error.Unexpected,
+        error.CurlNetworkError,
+        error.CurlTlsError,
+        error.CurlTimeout,
+        error.CurlAborted,
         => true,
         else => false,
     };
@@ -143,13 +155,16 @@ fn computeBackoff(attempt: u32) u64 {
     return @as(u64, 500) * (@as(u64, 1) << @intCast(attempt));
 }
 
+fn classifyCurlExit(code: u32) anyerror {
+    return switch (code) {
+        5, 6, 7, 8, 9, 16, 18, 28, 35, 52, 55, 56, 92, 95, 96, 97 => error.CurlNetworkError,
+        51, 58, 59, 60, 66, 77, 80, 82, 83, 90, 91 => error.CurlTlsError,
+        2, 3, 4, 22, 27, 33, 43, 45, 47 => error.CurlAborted,
+        else => error.CurlSpawnFailed,
+    };
+}
+
 fn doRequest(allocator: std.mem.Allocator, api_key: []const u8, prompt: []const u8) ![]u8 {
-    var client = std.http.Client{ .allocator = allocator };
-    defer client.deinit();
-
-    const auth_header = try std.fmt.allocPrint(allocator, "Bearer {s}", .{api_key});
-    defer allocator.free(auth_header);
-
     const Message = struct {
         role: []const u8,
         content: []const u8,
@@ -176,33 +191,105 @@ fn doRequest(allocator: std.mem.Allocator, api_key: []const u8, prompt: []const 
 
     var body_list = std.ArrayList(u8).init(allocator);
     defer body_list.deinit();
-
     try std.json.stringify(request_payload, .{}, body_list.writer());
 
-    var response_body = std.ArrayList(u8).init(allocator);
-    defer response_body.deinit();
+    const auth_header = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{api_key});
+    defer allocator.free(auth_header);
 
-    const result = try client.fetch(.{
-        .method = .POST,
-        .location = .{ .url = endpoint_url },
-        .headers = .{
-            .content_type = .{ .override = "application/json" },
-            .authorization = .{ .override = auth_header },
-            .accept_encoding = .{ .override = "identity" },
-        },
-        .extra_headers = &.{
-            .{ .name = "Accept", .value = "application/json" },
-            .{ .name = "User-Agent", .value = "zig-hpc-ai-client/1.0" },
-        },
-        .payload = body_list.items,
-        .response_storage = .{ .dynamic = &response_body },
-        .max_append_size = max_response_bytes,
-    });
+    const timeout_str = try std.fmt.allocPrint(allocator, "{d}", .{request_timeout_seconds});
+    defer allocator.free(timeout_str);
 
-    const status_code = @intFromEnum(result.status);
+    const status_format = "\n__HTTP_STATUS__%{http_code}";
+
+    const argv = [_][]const u8{
+        "curl",
+        "-sS",
+        "--no-progress-meter",
+        "--http1.1",
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: application/json",
+        "-H",
+        auth_header,
+        "-H",
+        "Accept: application/json",
+        "-H",
+        "Accept-Encoding: identity",
+        "-H",
+        "User-Agent: zig-hpc-ai-client/1.0",
+        "--data-binary",
+        "@-",
+        "--max-time",
+        timeout_str,
+        "-o",
+        "-",
+        "-w",
+        status_format,
+        endpoint_url,
+    };
+
+    var child = std.process.Child.init(&argv, allocator);
+    child.stdin_behavior = .Pipe;
+    child.stdout_behavior = .Pipe;
+    child.stderr_behavior = .Pipe;
+
+    child.spawn() catch {
+        return error.CurlSpawnFailed;
+    };
+
+    var spawn_ok = false;
+    defer if (!spawn_ok) {
+        _ = child.kill() catch {};
+    };
+
+    const stdin_file = child.stdin orelse {
+        return error.CurlSpawnFailed;
+    };
+    stdin_file.writeAll(body_list.items) catch |err| {
+        return err;
+    };
+    stdin_file.close();
+    child.stdin = null;
+
+    var stdout_buf: std.ArrayListUnmanaged(u8) = .{};
+    defer stdout_buf.deinit(allocator);
+    var stderr_buf: std.ArrayListUnmanaged(u8) = .{};
+    defer stderr_buf.deinit(allocator);
+
+    try child.collectOutput(allocator, &stdout_buf, &stderr_buf, max_response_bytes);
+    const term = try child.wait();
+    spawn_ok = true;
+
+    switch (term) {
+        .Exited => |code| {
+            if (code != 0) {
+                std.debug.print("curl exit {d}: {s}\n", .{ code, stderr_buf.items });
+                return classifyCurlExit(code);
+            }
+        },
+        .Signal, .Stopped, .Unknown => {
+            std.debug.print("curl terminated abnormally: {any} stderr={s}\n", .{ term, stderr_buf.items });
+            return error.CurlAborted;
+        },
+    }
+
+    const marker_pos = std.mem.lastIndexOf(u8, stdout_buf.items, status_marker) orelse {
+        std.debug.print("curl output missing status marker (len={d})\n", .{stdout_buf.items.len});
+        return error.MissingStatusMarker;
+    };
+
+    const body_slice = stdout_buf.items[0..marker_pos];
+    const status_slice = stdout_buf.items[marker_pos + status_marker.len ..];
+    const status_trimmed = std.mem.trim(u8, status_slice, " \t\r\n");
+
+    const status_code = std.fmt.parseInt(u32, status_trimmed, 10) catch {
+        std.debug.print("invalid status code: '{s}'\n", .{status_trimmed});
+        return error.MissingStatusMarker;
+    };
 
     if (status_code >= 400) {
-        std.debug.print("HTTP error {d}: {s}\n", .{ status_code, response_body.items });
+        std.debug.print("HTTP error {d}: {s}\n", .{ status_code, body_slice });
 
         if (status_code == 408 or status_code == 409 or status_code == 425 or status_code == 429 or status_code >= 500) {
             return error.HttpStatusError;
@@ -211,7 +298,7 @@ fn doRequest(allocator: std.mem.Allocator, api_key: []const u8, prompt: []const 
         return error.HttpRequestFailed;
     }
 
-    return try response_body.toOwnedSlice();
+    return try allocator.dupe(u8, body_slice);
 }
 
 fn runWithRetries(allocator: std.mem.Allocator, api_key: []const u8, prompt: []const u8) ![]u8 {
