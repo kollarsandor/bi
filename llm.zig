@@ -45,6 +45,22 @@ pub fn complete(allocator: std.mem.Allocator, api_key: []const u8, prompt: []con
     return runWithRetries(allocator, api_key, prompt);
 }
 
+pub const StreamHandler = struct {
+    ctx: *anyopaque,
+    on_chunk: *const fn (ctx: *anyopaque, text: []const u8) anyerror!void,
+};
+
+pub fn completeStream(
+    allocator: std.mem.Allocator,
+    api_key: []const u8,
+    prompt: []const u8,
+    handler: StreamHandler,
+) !void {
+    if (std.mem.trim(u8, api_key, " \t\r\n").len == 0) return error.MissingRequiredEnv;
+    if (prompt.len == 0) return error.InvalidArgument;
+    return doStreamRequest(allocator, api_key, prompt, handler);
+}
+
 fn extractText(allocator: std.mem.Allocator, json_str: []const u8) ![]u8 {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_str, .{}) catch {
         return error.InvalidJson;
@@ -291,6 +307,188 @@ fn doRequest(allocator: std.mem.Allocator, api_key: []const u8, prompt: []const 
     }
 
     return allocator.dupe(u8, body_slice);
+}
+
+fn doStreamRequest(
+    allocator: std.mem.Allocator,
+    api_key: []const u8,
+    prompt: []const u8,
+    handler: StreamHandler,
+) !void {
+    const Message = struct {
+        role: []const u8,
+        content: []const u8,
+    };
+
+    const RequestPayload = struct {
+        model: []const u8,
+        messages: []const Message,
+        max_tokens: u32,
+        stream: bool,
+    };
+
+    const messages = [_]Message{
+        .{ .role = "system", .content = system_prompt },
+        .{ .role = "user", .content = prompt },
+    };
+
+    const payload = RequestPayload{
+        .model = model_name,
+        .messages = messages[0..],
+        .max_tokens = max_tokens,
+        .stream = true,
+    };
+
+    var body_list = std.ArrayList(u8).init(allocator);
+    defer body_list.deinit();
+    try std.json.stringify(payload, .{}, body_list.writer());
+
+    const auth_header = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{api_key});
+    defer allocator.free(auth_header);
+
+    const timeout_str = try std.fmt.allocPrint(allocator, "{d}", .{request_timeout_seconds});
+    defer allocator.free(timeout_str);
+
+    const argv = [_][]const u8{
+        "curl",
+        "-sS",
+        "-N",
+        "--no-progress-meter",
+        "--fail-with-body",
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: application/json",
+        "-H",
+        auth_header,
+        "-H",
+        "Accept: text/event-stream",
+        "-H",
+        "Accept-Encoding: identity",
+        "-H",
+        "User-Agent: zig-hpc-ai-client/1.0",
+        "--data-binary",
+        "@-",
+        "--max-time",
+        timeout_str,
+        "-o",
+        "-",
+        endpoint_url,
+    };
+
+    var child = std.process.Child.init(&argv, allocator);
+    child.stdin_behavior = .Pipe;
+    child.stdout_behavior = .Pipe;
+    child.stderr_behavior = .Ignore;
+
+    child.spawn() catch return error.CurlSpawnFailed;
+
+    var needs_kill = true;
+    defer if (needs_kill) {
+        _ = child.kill() catch {};
+    };
+
+    {
+        const stdin_file = child.stdin orelse return error.CurlSpawnFailed;
+        defer {
+            stdin_file.close();
+            child.stdin = null;
+        }
+        stdin_file.writeAll(body_list.items) catch |err| switch (err) {
+            error.BrokenPipe,
+            error.ConnectionResetByPeer,
+            error.OperationAborted,
+            => return error.CurlAborted,
+            else => return err,
+        };
+    }
+
+    const stdout_file = child.stdout orelse return error.CurlSpawnFailed;
+
+    var line_buf = std.ArrayList(u8).init(allocator);
+    defer line_buf.deinit();
+
+    var read_buf: [8192]u8 = undefined;
+    var error_tail = std.ArrayList(u8).init(allocator);
+    defer error_tail.deinit();
+
+    while (true) {
+        const n = stdout_file.read(&read_buf) catch |err| switch (err) {
+            error.BrokenPipe, error.ConnectionResetByPeer => break,
+            else => return err,
+        };
+        if (n == 0) break;
+
+        if (line_buf.items.len + n > 4 * 1024 * 1024) {
+            return error.UnexpectedResponseFormat;
+        }
+
+        try line_buf.appendSlice(read_buf[0..n]);
+
+        if (error_tail.items.len < 8 * 1024) {
+            const room = 8 * 1024 - error_tail.items.len;
+            const take = @min(room, n);
+            try error_tail.appendSlice(read_buf[0..take]);
+        }
+
+        while (std.mem.indexOfScalar(u8, line_buf.items, '\n')) |nl| {
+            var line = line_buf.items[0..nl];
+            if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+
+            try processSseLine(line, allocator, handler);
+
+            const rest_len = line_buf.items.len - nl - 1;
+            std.mem.copyForwards(u8, line_buf.items[0..rest_len], line_buf.items[nl + 1 ..]);
+            line_buf.shrinkRetainingCapacity(rest_len);
+        }
+    }
+
+    if (line_buf.items.len > 0) {
+        try processSseLine(line_buf.items, allocator, handler);
+    }
+
+    const term = try child.wait();
+    needs_kill = false;
+
+    switch (term) {
+        .Exited => |code| {
+            if (code == 0) return;
+            if (code == 22) return error.HttpRequestFailed;
+            return classifyCurlExit(code);
+        },
+        .Signal, .Stopped, .Unknown => return error.CurlAborted,
+    }
+}
+
+fn processSseLine(line: []const u8, allocator: std.mem.Allocator, handler: StreamHandler) !void {
+    if (line.len == 0) return;
+    if (!std.mem.startsWith(u8, line, "data:")) return;
+
+    var payload = line["data:".len..];
+    payload = std.mem.trim(u8, payload, " \t");
+
+    if (payload.len == 0) return;
+    if (std.mem.eql(u8, payload, "[DONE]")) return;
+
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, payload, .{}) catch return;
+    defer parsed.deinit();
+
+    if (parsed.value != .object) return;
+
+    const choices = parsed.value.object.get("choices") orelse return;
+    if (choices != .array or choices.array.items.len == 0) return;
+
+    const first = choices.array.items[0];
+    if (first != .object) return;
+
+    const delta = first.object.get("delta") orelse return;
+    if (delta != .object) return;
+
+    const content = delta.object.get("content") orelse return;
+    if (content != .string) return;
+    if (content.string.len == 0) return;
+
+    try handler.on_chunk(handler.ctx, content.string);
 }
 
 fn runWithRetries(allocator: std.mem.Allocator, api_key: []const u8, prompt: []const u8) ![]u8 {

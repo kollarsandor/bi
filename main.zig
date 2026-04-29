@@ -23,6 +23,7 @@ const Route = enum {
     info,
     health,
     chat,
+    chat_stream,
     not_found,
 };
 
@@ -62,6 +63,21 @@ const chat_method_not_allowed_headers = [_]std.http.Header{
     .{ .name = "access-control-allow-origin", .value = "*" },
     .{ .name = "cache-control", .value = "no-store" },
     .{ .name = "allow", .value = "POST, OPTIONS" },
+};
+
+const chat_stream_method_not_allowed_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "application/json; charset=utf-8" },
+    .{ .name = "access-control-allow-origin", .value = "*" },
+    .{ .name = "cache-control", .value = "no-store" },
+    .{ .name = "allow", .value = "POST, OPTIONS" },
+};
+
+const sse_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "text/event-stream; charset=utf-8" },
+    .{ .name = "cache-control", .value = "no-cache, no-store" },
+    .{ .name = "access-control-allow-origin", .value = "*" },
+    .{ .name = "x-accel-buffering", .value = "no" },
+    .{ .name = "connection", .value = "close" },
 };
 
 const cors_preflight_headers = [_]std.http.Header{
@@ -320,6 +336,23 @@ fn handleRequest(ctx: ServerContext, request: *std.http.Server.Request, keep_ali
                 },
             }
         },
+        .chat_stream => {
+            switch (method) {
+                .POST => {
+                    try handleChatStream(ctx, request);
+                    return;
+                },
+                else => {
+                    const drained = try discardRequestBodyLimited(request, ctx.max_request_body);
+                    if (!drained) {
+                        try sendErrorJson(request, .payload_too_large, "request body too large", false, &json_headers);
+                        return;
+                    }
+                    try sendErrorJson(request, .method_not_allowed, "method not allowed", keep_alive, &chat_stream_method_not_allowed_headers);
+                    return;
+                },
+            }
+        },
         .not_found => {
             const drained = try discardRequestBodyLimited(request, ctx.max_request_body);
             if (!drained) {
@@ -351,6 +384,10 @@ fn respondInfo(ctx: ServerContext, request: *std.http.Server.Request, head_only:
     try std.json.stringify("POST /chat", .{}, writer);
     try writer.writeAll(":");
     try std.json.stringify("body {\"prompt\":\"...\"} returns {\"text\":\"...\",\"model\":\"...\"}", .{}, writer);
+    try writer.writeAll(",");
+    try std.json.stringify("POST /chat/stream", .{}, writer);
+    try writer.writeAll(":");
+    try std.json.stringify("body {\"prompt\":\"...\"} returns SSE events: data: {\"text\":\"...\"} per token, terminated by data: [DONE]", .{}, writer);
     try writer.writeAll("}}");
 
     try request.respond(if (head_only) "" else out.items, .{
@@ -477,6 +514,186 @@ fn handleChat(ctx: ServerContext, request: *std.http.Server.Request, keep_alive:
     });
 }
 
+const StreamCtx = struct {
+    response: *std.http.Server.Response,
+    allocator: Allocator,
+    write_failed: bool,
+    chunk_count: usize,
+
+    fn writeChunk(self_ptr: *anyopaque, text: []const u8) anyerror!void {
+        const self: *StreamCtx = @ptrCast(@alignCast(self_ptr));
+        if (self.write_failed) return;
+
+        var buf = std.ArrayList(u8).init(self.allocator);
+        defer buf.deinit();
+
+        buf.appendSlice("data: {\"text\":") catch {
+            self.write_failed = true;
+            return;
+        };
+        std.json.stringify(text, .{}, buf.writer()) catch {
+            self.write_failed = true;
+            return;
+        };
+        buf.appendSlice("}\n\n") catch {
+            self.write_failed = true;
+            return;
+        };
+
+        const w = self.response.writer();
+        w.writeAll(buf.items) catch {
+            self.write_failed = true;
+            return;
+        };
+        self.response.flush() catch {
+            self.write_failed = true;
+            return;
+        };
+        self.chunk_count += 1;
+    }
+};
+
+fn handleChatStream(ctx: ServerContext, request: *std.http.Server.Request) !void {
+    if (!requestHasJsonContentType(request)) {
+        const drained = try discardRequestBodyLimited(request, ctx.max_request_body);
+        if (!drained) {
+            try sendErrorJson(request, .payload_too_large, "request body too large", false, &json_headers);
+            return;
+        }
+        try sendErrorJson(request, .unsupported_media_type, "content-type must be application/json", false, &json_headers);
+        return;
+    }
+
+    const body_reader = try request.reader();
+    const body = body_reader.readAllAlloc(ctx.allocator, ctx.max_request_body) catch |err| {
+        switch (err) {
+            error.StreamTooLong => {
+                try sendErrorJson(request, .payload_too_large, "request body too large", false, &json_headers);
+                return;
+            },
+            error.OutOfMemory => {
+                try sendErrorJson(request, .internal_server_error, "out of memory", false, &json_headers);
+                return;
+            },
+            else => return err,
+        }
+    };
+    defer ctx.allocator.free(body);
+
+    if (body.len == 0) {
+        try sendErrorJson(request, .bad_request, "empty request body", false, &json_headers);
+        return;
+    }
+
+    var parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, body, .{}) catch |err| {
+        if (err == error.OutOfMemory) {
+            try sendErrorJson(request, .internal_server_error, "out of memory", false, &json_headers);
+            return;
+        }
+        try sendErrorJson(request, .bad_request, "invalid json", false, &json_headers);
+        return;
+    };
+    defer parsed.deinit();
+
+    if (parsed.value != .object) {
+        try sendErrorJson(request, .bad_request, "expected json object", false, &json_headers);
+        return;
+    }
+
+    const prompt_field_count = countTopLevelPromptFields(body) catch {
+        try sendErrorJson(request, .bad_request, "invalid json", false, &json_headers);
+        return;
+    };
+
+    if (prompt_field_count > 1) {
+        try sendErrorJson(request, .bad_request, "duplicate prompt field", false, &json_headers);
+        return;
+    }
+
+    const prompt_val = parsed.value.object.get("prompt") orelse {
+        try sendErrorJson(request, .bad_request, "missing prompt field", false, &json_headers);
+        return;
+    };
+
+    if (prompt_val != .string) {
+        try sendErrorJson(request, .bad_request, "prompt must be a string", false, &json_headers);
+        return;
+    }
+
+    const prompt = prompt_val.string;
+
+    if (prompt.len == 0 or isBlankUtf8(prompt)) {
+        try sendErrorJson(request, .bad_request, "prompt must not be empty", false, &json_headers);
+        return;
+    }
+
+    if (prompt.len > ctx.max_prompt_bytes) {
+        try sendErrorJson(request, .payload_too_large, "prompt too large", false, &json_headers);
+        return;
+    }
+
+    var send_buffer: [16 * 1024]u8 = undefined;
+    var response = request.respondStreaming(.{
+        .send_buffer = &send_buffer,
+        .respond_options = .{
+            .status = .ok,
+            .keep_alive = false,
+            .extra_headers = &sse_headers,
+        },
+    });
+
+    var stream_ctx = StreamCtx{
+        .response = &response,
+        .allocator = ctx.allocator,
+        .write_failed = false,
+        .chunk_count = 0,
+    };
+
+    {
+        const w = response.writer();
+        const open_event = "event: open\ndata: {\"model\":\"" ++ llm.model_name ++ "\"}\n\n";
+        w.writeAll(open_event) catch {
+            stream_ctx.write_failed = true;
+        };
+        if (!stream_ctx.write_failed) {
+            response.flush() catch {
+                stream_ctx.write_failed = true;
+            };
+        }
+    }
+
+    const handler = llm.StreamHandler{
+        .ctx = @ptrCast(&stream_ctx),
+        .on_chunk = StreamCtx.writeChunk,
+    };
+
+    if (!stream_ctx.write_failed) {
+        llm.completeStream(ctx.allocator, ctx.api_key, prompt, handler) catch |err| {
+            const name = @errorName(err);
+            std.debug.print("llm.completeStream error: {s}\n", .{name});
+
+            if (!stream_ctx.write_failed) {
+                const w = response.writer();
+                w.writeAll("event: error\ndata: {\"error\":") catch {};
+                std.json.stringify(name, .{}, w) catch {};
+                w.writeAll("}\n\n") catch {};
+                response.flush() catch {};
+            }
+
+            response.end() catch {};
+            return;
+        };
+    }
+
+    if (!stream_ctx.write_failed) {
+        const w = response.writer();
+        try w.writeAll("data: [DONE]\n\n");
+        try response.flush();
+    }
+
+    try response.end();
+}
+
 fn sendErrorJson(request: *std.http.Server.Request, status: std.http.Status, message: []const u8, keep_alive: bool, headers: []const std.http.Header) !void {
     var out = std.ArrayList(u8).init(std.heap.page_allocator);
     defer out.deinit();
@@ -543,6 +760,10 @@ fn routeForRawPath(path: []const u8) Route {
 
     if (std.mem.eql(u8, path, "/chat")) {
         return .chat;
+    }
+
+    if (std.mem.eql(u8, path, "/chat/stream")) {
+        return .chat_stream;
     }
 
     return .not_found;
