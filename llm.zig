@@ -14,6 +14,7 @@ pub const Error = error{
     CurlTimeout,
     CurlAborted,
     MissingStatusMarker,
+    InvalidArgument,
 };
 
 pub const endpoint_url: []const u8 = "https://api.hpc-ai.com/inference/v1/chat/completions";
@@ -31,14 +32,16 @@ pub fn getRequiredEnv(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
         else => return err,
     };
     defer allocator.free(value);
+
     const trimmed = std.mem.trim(u8, value, " \t\r\n");
-    if (trimmed.len == 0) {
-        return error.MissingRequiredEnv;
-    }
-    return try allocator.dupe(u8, trimmed);
+    if (trimmed.len == 0) return error.MissingRequiredEnv;
+
+    return allocator.dupe(u8, trimmed);
 }
 
 pub fn complete(allocator: std.mem.Allocator, api_key: []const u8, prompt: []const u8) ![]u8 {
+    if (std.mem.trim(u8, api_key, " \t\r\n").len == 0) return error.MissingRequiredEnv;
+    if (prompt.len == 0) return error.InvalidArgument;
     return runWithRetries(allocator, api_key, prompt);
 }
 
@@ -51,9 +54,7 @@ fn extractText(allocator: std.mem.Allocator, json_str: []const u8) ![]u8 {
     const root = parsed.value;
     if (root != .object) return error.UnexpectedResponseFormat;
 
-    const choices_val = root.object.get("choices") orelse {
-        return error.NoChoicesReturned;
-    };
+    const choices_val = root.object.get("choices") orelse return error.NoChoicesReturned;
     if (choices_val != .array) return error.NoChoicesReturned;
     if (choices_val.array.items.len == 0) return error.NoChoicesReturned;
 
@@ -69,7 +70,7 @@ fn extractText(allocator: std.mem.Allocator, json_str: []const u8) ![]u8 {
         .string => |s| {
             const trimmed = std.mem.trim(u8, s, " \t\r\n");
             if (trimmed.len == 0) return error.EmptyResponse;
-            return try allocator.dupe(u8, trimmed);
+            return allocator.dupe(u8, trimmed);
         },
         .array => |arr| {
             var list = std.ArrayList(u8).init(allocator);
@@ -88,20 +89,19 @@ fn extractText(allocator: std.mem.Allocator, json_str: []const u8) ![]u8 {
 
                 switch (item_text) {
                     .string => |text_string| {
-                        if (found_text) {
-                            try list.appendSlice("\n");
-                        }
-                        try list.appendSlice(text_string);
+                        const text_trimmed = std.mem.trim(u8, text_string, " \t\r\n");
+                        if (text_trimmed.len == 0) continue;
+                        if (found_text) try list.append('\n');
+                        try list.appendSlice(text_trimmed);
                         found_text = true;
                     },
                     .object => |text_object| {
                         const value = text_object.get("value") orelse continue;
                         if (value != .string) continue;
-
-                        if (found_text) {
-                            try list.appendSlice("\n");
-                        }
-                        try list.appendSlice(value.string);
+                        const text_trimmed = std.mem.trim(u8, value.string, " \t\r\n");
+                        if (text_trimmed.len == 0) continue;
+                        if (found_text) try list.append('\n');
+                        try list.appendSlice(text_trimmed);
                         found_text = true;
                     },
                     else => continue,
@@ -113,7 +113,7 @@ fn extractText(allocator: std.mem.Allocator, json_str: []const u8) ![]u8 {
             const trimmed = std.mem.trim(u8, list.items, " \t\r\n");
             if (trimmed.len == 0) return error.EmptyResponse;
 
-            return try allocator.dupe(u8, trimmed);
+            return allocator.dupe(u8, trimmed);
         },
         else => return error.UnexpectedResponseFormat,
     }
@@ -146,21 +146,26 @@ fn isRetryable(err: anyerror) bool {
         error.CurlTlsError,
         error.CurlTimeout,
         error.CurlAborted,
+        error.InvalidJson,
+        error.MissingStatusMarker,
         => true,
         else => false,
     };
 }
 
 fn computeBackoff(attempt: u32) u64 {
-    return @as(u64, 500) * (@as(u64, 1) << @intCast(attempt));
+    if (attempt >= 63) return std.math.maxInt(u64) / std.time.ns_per_ms;
+    const factor = @as(u64, 1) << @intCast(attempt);
+    return std.math.mul(u64, 500, factor) catch std.math.maxInt(u64) / std.time.ns_per_ms;
 }
 
-fn classifyCurlExit(code: u32) anyerror {
+fn classifyCurlExit(code: u8) anyerror {
     return switch (code) {
-        5, 6, 7, 8, 9, 16, 18, 28, 35, 52, 55, 56, 92, 95, 96, 97 => error.CurlNetworkError,
+        28 => error.CurlTimeout,
+        5, 6, 7, 8, 9, 16, 18, 26, 35, 52, 55, 56, 92, 95, 96, 97 => error.CurlNetworkError,
         51, 58, 59, 60, 66, 77, 80, 82, 83, 90, 91 => error.CurlTlsError,
-        2, 3, 4, 22, 27, 33, 43, 45, 47 => error.CurlAborted,
-        else => error.CurlSpawnFailed,
+        1, 2, 3, 4, 22, 27, 33, 43, 45, 47 => error.CurlAborted,
+        else => error.HttpRequestFailed,
     };
 }
 
@@ -184,7 +189,7 @@ fn doRequest(allocator: std.mem.Allocator, api_key: []const u8, prompt: []const 
 
     const request_payload = RequestPayload{
         .model = model_name,
-        .messages = &messages,
+        .messages = messages[0..],
         .max_tokens = max_tokens,
         .stream = false,
     };
@@ -199,13 +204,10 @@ fn doRequest(allocator: std.mem.Allocator, api_key: []const u8, prompt: []const 
     const timeout_str = try std.fmt.allocPrint(allocator, "{d}", .{request_timeout_seconds});
     defer allocator.free(timeout_str);
 
-    const status_format = "\n__HTTP_STATUS__%{http_code}";
-
     const argv = [_][]const u8{
         "curl",
         "-sS",
         "--no-progress-meter",
-        "--http1.1",
         "-X",
         "POST",
         "-H",
@@ -225,7 +227,7 @@ fn doRequest(allocator: std.mem.Allocator, api_key: []const u8, prompt: []const 
         "-o",
         "-",
         "-w",
-        status_format,
+        "\n__HTTP_STATUS__%{http_code}",
         endpoint_url,
     };
 
@@ -234,23 +236,27 @@ fn doRequest(allocator: std.mem.Allocator, api_key: []const u8, prompt: []const 
     child.stdout_behavior = .Pipe;
     child.stderr_behavior = .Pipe;
 
-    child.spawn() catch {
-        return error.CurlSpawnFailed;
-    };
+    child.spawn() catch return error.CurlSpawnFailed;
 
-    var spawn_ok = false;
-    defer if (!spawn_ok) {
+    var needs_kill = true;
+    defer if (needs_kill) {
         _ = child.kill() catch {};
     };
 
-    const stdin_file = child.stdin orelse {
-        return error.CurlSpawnFailed;
-    };
-    stdin_file.writeAll(body_list.items) catch |err| {
-        return err;
-    };
-    stdin_file.close();
-    child.stdin = null;
+    {
+        const stdin_file = child.stdin orelse return error.CurlSpawnFailed;
+        defer {
+            stdin_file.close();
+            child.stdin = null;
+        }
+        stdin_file.writeAll(body_list.items) catch |err| switch (err) {
+            error.BrokenPipe,
+            error.ConnectionResetByPeer,
+            error.OperationAborted,
+            => return error.CurlAborted,
+            else => return err,
+        };
+    }
 
     var stdout_buf: std.ArrayListUnmanaged(u8) = .{};
     defer stdout_buf.deinit(allocator);
@@ -259,66 +265,57 @@ fn doRequest(allocator: std.mem.Allocator, api_key: []const u8, prompt: []const 
 
     try child.collectOutput(allocator, &stdout_buf, &stderr_buf, max_response_bytes);
     const term = try child.wait();
-    spawn_ok = true;
+    needs_kill = false;
 
     switch (term) {
         .Exited => |code| {
-            if (code != 0) {
-                std.debug.print("curl exit {d}: {s}\n", .{ code, stderr_buf.items });
-                return classifyCurlExit(code);
-            }
+            if (code != 0) return classifyCurlExit(code);
         },
-        .Signal, .Stopped, .Unknown => {
-            std.debug.print("curl terminated abnormally: {any} stderr={s}\n", .{ term, stderr_buf.items });
-            return error.CurlAborted;
-        },
+        .Signal, .Stopped, .Unknown => return error.CurlAborted,
     }
 
-    const marker_pos = std.mem.lastIndexOf(u8, stdout_buf.items, status_marker) orelse {
-        std.debug.print("curl output missing status marker (len={d})\n", .{stdout_buf.items.len});
-        return error.MissingStatusMarker;
-    };
+    const marker_pos = std.mem.lastIndexOf(u8, stdout_buf.items, status_marker) orelse return error.MissingStatusMarker;
 
     const body_slice = stdout_buf.items[0..marker_pos];
     const status_slice = stdout_buf.items[marker_pos + status_marker.len ..];
     const status_trimmed = std.mem.trim(u8, status_slice, " \t\r\n");
+    if (status_trimmed.len == 0) return error.MissingStatusMarker;
 
-    const status_code = std.fmt.parseInt(u32, status_trimmed, 10) catch {
-        std.debug.print("invalid status code: '{s}'\n", .{status_trimmed});
-        return error.MissingStatusMarker;
-    };
+    const status_code = std.fmt.parseInt(u16, status_trimmed, 10) catch return error.MissingStatusMarker;
 
     if (status_code >= 400) {
-        std.debug.print("HTTP error {d}: {s}\n", .{ status_code, body_slice });
-
         if (status_code == 408 or status_code == 409 or status_code == 425 or status_code == 429 or status_code >= 500) {
             return error.HttpStatusError;
         }
-
         return error.HttpRequestFailed;
     }
 
-    return try allocator.dupe(u8, body_slice);
+    return allocator.dupe(u8, body_slice);
 }
 
 fn runWithRetries(allocator: std.mem.Allocator, api_key: []const u8, prompt: []const u8) ![]u8 {
-    var attempt: u32 = 0;
+    var request_attempts: u32 = 0;
 
-    while (true) {
+    while (request_attempts < max_attempts) {
         const response_body = doRequest(allocator, api_key, prompt) catch |err| {
-            attempt += 1;
-
-            if (!isRetryable(err) or attempt >= max_attempts) {
-                return err;
-            }
-
-            const backoff_ms = computeBackoff(attempt - 1);
-            std.time.sleep(backoff_ms * std.time.ns_per_ms);
+            request_attempts += 1;
+            if (!isRetryable(err) or request_attempts >= max_attempts) return err;
+            const backoff_ms = computeBackoff(request_attempts - 1);
+            const sleep_ns = std.math.mul(u64, backoff_ms, std.time.ns_per_ms) catch std.math.maxInt(u64);
+            std.time.sleep(sleep_ns);
             continue;
         };
-
         defer allocator.free(response_body);
 
-        return try extractText(allocator, response_body);
+        return extractText(allocator, response_body) catch |err| {
+            request_attempts += 1;
+            if (!isRetryable(err) or request_attempts >= max_attempts) return err;
+            const backoff_ms = computeBackoff(request_attempts - 1);
+            const sleep_ns = std.math.mul(u64, backoff_ms, std.time.ns_per_ms) catch std.math.maxInt(u64);
+            std.time.sleep(sleep_ns);
+            continue;
+        };
     }
+
+    return error.HttpRequestFailed;
 }
